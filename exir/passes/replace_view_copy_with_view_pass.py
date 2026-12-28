@@ -188,6 +188,11 @@ def is_copy_to_view_safe(
         if copy_root in input_roots:
             last_copy_read = index
 
+    # A placeholder's storage is still the caller's input or the program
+    # buffer after the graph returns, even when no later node reads it.
+    if base_root.op == "placeholder":
+        last_base_read = len(nodes)
+
     for index, current in enumerate(nodes[copy_index + 1 :], copy_index + 1):
         mutated_roots = {
             _alias_root(input_node, aliases, roots)
@@ -425,6 +430,30 @@ class _ViewSpec(TensorSpec):
         object.__setattr__(self, name, val)
 
 
+def _retarget_view_spec_bases(
+    graph_module: torch.fx.GraphModule, old_spec: TensorSpec, new_spec: TensorSpec
+) -> None:
+    seen: Set[int] = set()
+
+    def walk(spec: Any) -> None:
+        if isinstance(spec, _ViewSpec) and id(spec) not in seen:
+            seen.add(id(spec))
+            if spec._base is old_spec:
+                # _ViewSpec reads base fields with object.__getattribute__,
+                # so the base must stay a plain TensorSpec.
+                spec._base = (
+                    new_spec._base if isinstance(new_spec, _ViewSpec) else new_spec
+                )
+            walk(spec._base)
+        elif isinstance(spec, (list, tuple)):
+            for item in spec:
+                walk(item)
+
+    for node in graph_module.graph.nodes:
+        if "spec" in node.meta:
+            walk(node.meta["spec"])
+
+
 class ReplaceViewCopyWithViewPass(PassBase):
     def __init__(self) -> None:
         super().__init__()
@@ -480,6 +509,10 @@ class ReplaceViewCopyWithViewPass(PassBase):
                                     ),
                                     other_node.meta["spec"],
                                 )
+                        # A later view may already have captured old_spec as its
+                        # _ViewSpec base. Retarget those bases too, or the later
+                        # view keeps the unused copy's storage.
+                        _retarget_view_spec_bases(module, old_spec, view_spec)
 
                     n_replaced += 1
 
@@ -517,4 +550,6 @@ class ReplaceViewCopyWithViewPass(PassBase):
                 # the output pointer could be modified at runtime (T187925929)
                 if _is_view_copy(node) and all(u.op != "output" for u in node.users):
                     base, size = node.args
-                    assert not _is_view_copy(base)
+                    # Nested view_copy is kept when rebasing would cross a write.
+                    if _is_view_copy(base):
+                        continue

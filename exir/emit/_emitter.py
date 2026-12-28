@@ -60,6 +60,7 @@ from executorch.exir.schema import (
     DataLocation,
     DelegateCall,
     DelegateScratch,
+    DeviceType,
     Double,
     DoubleList,
     EValue,
@@ -99,6 +100,28 @@ from torch.export.exported_program import ExportedProgram, ExportGraphSignature
 from torch.fx.node import Node
 from torch.utils import _pytree as pytree
 from typing_extensions import TypeAlias
+
+
+def _sync_view_spec_dynamism(spec: Any) -> None:
+    # Map and scan mark stacked outputs dynamic after view specs were created.
+    # A view of that output must use the same dynamism, and its creation guard
+    # must accept the new value.
+    from executorch.exir.passes.replace_view_copy_with_view_pass import _ViewSpec
+
+    if isinstance(spec, _ViewSpec):
+        base = object.__getattribute__(spec, "_base")
+        _sync_view_spec_dynamism(base)
+        object.__setattr__(spec, "_unguarded_access", True)
+        try:
+            spec.shape_dynamism = base.shape_dynamism
+            for guard in object.__getattribute__(spec, "_guards"):
+                if guard.name == "shape_dynamism_init":
+                    guard.expected_val = base.shape_dynamism
+        finally:
+            object.__setattr__(spec, "_unguarded_access", False)
+    elif isinstance(spec, (list, tuple)):
+        for item in spec:
+            _sync_view_spec_dynamism(item)
 
 
 @dataclass
@@ -443,6 +466,7 @@ class _Emitter(torch.fx.Interpreter):
             spec.extra_tensor_info is not None
             and spec.extra_tensor_info.fully_qualified_name is not None
             and spec.extra_tensor_info.location == TensorDataLocation.EXTERNAL
+            and not self._is_view_of_external_constant(spec)
         ):
             assert (
                 constant_tag is not None
@@ -530,6 +554,7 @@ class _Emitter(torch.fx.Interpreter):
             elif (
                 spec.extra_tensor_info is not None
                 and spec.extra_tensor_info.location == TensorDataLocation.EXTERNAL
+                and not self._is_view_of_external_constant(spec)
             ):
                 buffer_idx = self.program_state.external_constant_hash.get(hashed, -1)
                 if buffer_idx != -1:
@@ -564,7 +589,19 @@ class _Emitter(torch.fx.Interpreter):
                 )
 
         # For constant tensors, allocation_info = None.
-        return EValue(make_tensor_value(buffer_idx, allocation_info, spec))
+        tensor_value = make_tensor_value(buffer_idx, allocation_info, spec)
+        if spec.const and self._is_view_of_external_constant(spec):
+            extra = tensor_value.extra_tensor_info
+            if extra is not None:
+                if spec.device == DeviceType.CPU:
+                    tensor_value.extra_tensor_info = None
+                else:
+                    tensor_value.extra_tensor_info = replace(
+                        extra,
+                        fully_qualified_name=None,
+                        location=TensorDataLocation.SEGMENT,
+                    )
+        return EValue(tensor_value)
 
     def _get_list_tuple_jit_type(
         self, val: Union[Tuple[_Argument], List[_Argument]]
@@ -678,6 +715,21 @@ class _Emitter(torch.fx.Interpreter):
         self.emitter_state.values.append(val)
         tensor = val.val if isinstance(val.val, Tensor) else None
         return _AbstractValue(len(self.emitter_state.values) - 1, tensor)
+
+    def _is_view_of_external_constant(self, spec: TensorSpec) -> bool:
+        # _ViewSpec shares extra_tensor_info with its base, so a view of an
+        # external weight looks like that same named constant. The view has a
+        # different shape, so it must be serialized as its own inline constant.
+        from executorch.exir.passes.replace_view_copy_with_view_pass import _ViewSpec
+
+        if not isinstance(spec, _ViewSpec):
+            return False
+        info = spec.extra_tensor_info
+        return (
+            info is not None
+            and info.fully_qualified_name is not None
+            and info.location == TensorDataLocation.EXTERNAL
+        )
 
     def _emit_spec(self, spec: ValueSpec) -> _EmitterValue:
         """Given the provided spec constructs the corresponding EValue from it and then emits it.
@@ -1290,6 +1342,7 @@ class _Emitter(torch.fx.Interpreter):
             assert len(specs) == 1
             assert isinstance(specs[0], TensorSpec)
             specs[0].shape_dynamism = TensorShapeDynamism.DYNAMIC_BOUND
+        self._sync_view_shape_dynamism()
 
         subemitter_binding_output_values = pytree.tree_map(
             lambda spec: self._emit_spec(spec),
@@ -1319,7 +1372,10 @@ class _Emitter(torch.fx.Interpreter):
         is_memory_planned = is_memory_planned or (
             spec.const and spec.storage is not None
         )
-        if is_static and is_memory_planned:
+        # Subgraph placeholders are rebound on every call, so a view there
+        # cannot reuse the planned storage of the tensor captured outside.
+        in_subgraph = not isinstance(self, _TopLevelEmitter)
+        if is_static and is_memory_planned and not in_subgraph:
             return self._emit_spec(spec)
 
         self_arg = self._emit_argument(args[0], torch.TensorType)  # pyre-ignore[6]
@@ -1343,6 +1399,7 @@ class _Emitter(torch.fx.Interpreter):
             )
         )
         self.chain.instructions.append(kernel)
+        self._record_stacktrace()
         return out_arg
 
     def _add_debug_handle(
@@ -1721,21 +1778,38 @@ class _Emitter(torch.fx.Interpreter):
         )
         self._add_debug_handle(len(self.chain.instructions) - 1, target)
 
-        # Get the stacktrace if it exists for each instruction.
-        if self.emitter_state.emit_stacktrace:
-            stack_trace = self.node.meta["stack_trace"]
-            chain_stacktrace = self.chain.stacktrace or []
-
-            chain_stacktrace.append(_stacktrace_to_framelist(stack_trace))
-            self._internal_assert_emitter(
-                len(chain_stacktrace) == len(self.chain.instructions),
-                self.node,
-                f"Each instruction should have corresponding stacktrace received {len(self.chain.instructions)} \
-                instructions and {len(chain_stacktrace)} stacktraces",
-            )
-            self.chain.stacktrace = chain_stacktrace
+        self._record_stacktrace()
 
         return cast(_EmitterValue, ret)
+
+    def _record_stacktrace(self) -> None:
+        # Get the stacktrace if it exists for each instruction.
+        if not self.emitter_state.emit_stacktrace:
+            return
+        stack_trace = self.node.meta.get("stack_trace")
+        if not isinstance(stack_trace, str):
+            stack_trace = ""
+        chain_stacktrace = self.chain.stacktrace or []
+        frame = _stacktrace_to_framelist(stack_trace)
+        # Control flow, frees, and subgraph moves can emit several instructions
+        # for one node. Give each of those instructions this node's trace.
+        while len(chain_stacktrace) < len(self.chain.instructions):
+            chain_stacktrace.append(frame)
+        self._internal_assert_emitter(
+            len(chain_stacktrace) == len(self.chain.instructions),
+            self.node,
+            f"Each instruction should have corresponding stacktrace received {len(self.chain.instructions)} \
+            instructions and {len(chain_stacktrace)} stacktraces",
+        )
+        self.chain.stacktrace = chain_stacktrace
+
+    def _sync_view_shape_dynamism(self) -> None:
+        for module in self.module.modules():
+            if not isinstance(module, torch.fx.GraphModule):
+                continue
+            for node in module.graph.nodes:
+                if "spec" in node.meta:
+                    _sync_view_spec_dynamism(node.meta["spec"])
 
     def _emit_free(self, spec: TensorSpec) -> _AbstractValue:
         """Emits a FreeCall instruction to release a given Unbounded Tensor's memory."""
@@ -1948,6 +2022,7 @@ class _Emitter(torch.fx.Interpreter):
             delegate_instruction_id = len(self.chain.instructions) - 1
             self._add_debug_handle(delegate_instruction_id, target, lowered_module)
             self._add_delegate_map(lowered_module, delegate_instruction_id)
+            self._record_stacktrace()
             return v
 
         elif isinstance(
@@ -1986,6 +2061,7 @@ class _Emitter(torch.fx.Interpreter):
                 raise InternalError(
                     self._emit_node_specific_error(self.node, str(e))
                 ) from e
+        self._record_stacktrace()
         return ret
 
 

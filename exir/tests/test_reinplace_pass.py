@@ -963,3 +963,18 @@ class TestReinplacePass(unittest.TestCase):
         # verify lowering succeeds (the in-place rewrites must
         # serialize cleanly into the ET program).
         edge.to_executorch()
+
+    def test_index_put_reading_mutated_tensor_is_not_reinplaced(self) -> None:
+        class SwapRows(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                y = torch.relu(x)
+                return y.index_put((torch.tensor([1, 0]),), y)
+
+        model = SwapRows()
+        x = torch.tensor([[1.0, 2.0, 3.0], [40.0, 50.0, 60.0]])
+        program = to_edge_transform_and_lower(
+            export(model, (x,), strict=True)
+        ).to_executorch(ExecutorchBackendConfig(run_reinplace_pass=True))
+        self.assertEqual(len(_find_nodes(program.exported_program(), "index_put_")), 0)
+        loaded = _load_for_executorch_from_buffer(program.buffer)
+        torch.testing.assert_close(loaded.forward((x,))[0], model(x))

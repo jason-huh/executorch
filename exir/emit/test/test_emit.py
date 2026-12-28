@@ -3559,3 +3559,101 @@ class TestEmit(unittest.TestCase):
             "non_const_buffer_device should be None when "
             "enable_non_cpu_memory_planning is False",
         )
+
+    def test_view_of_captured_tensor_in_map_body(self) -> None:
+        class MapBody(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("table", torch.arange(6.0))
+
+            def forward(self, x):
+                return torch_map(
+                    lambda row, table: row + table.view(2, 3)[1], x, self.table
+                )
+
+        model = MapBody()
+        x = torch.tensor([[1.0, 2.0, 3.0], [40.0, 50.0, 60.0]])
+        program = to_edge(export(model, (x,), strict=True)).to_executorch()
+        loaded = _load_for_executorch_from_buffer(program.buffer)
+        torch.testing.assert_close(loaded.forward((x,))[0], model(x))
+
+    def test_view_of_mutable_buffer_in_cond_branch(self) -> None:
+        class CondBranch(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("state", torch.zeros(6))
+
+            def forward(self, x):
+                y = torch_cond(
+                    x.sum() > 0,
+                    lambda state: state.view(2, 3) + 1,
+                    lambda state: state.view(2, 3) * 2,
+                    (self.state,),
+                )
+                self.state.add_(1)
+                return y
+
+        model = CondBranch()
+        x = torch.tensor([[1.0, 2.0, 3.0], [40.0, 50.0, 60.0]])
+        program = to_edge(export(model, (x,), strict=True)).to_executorch()
+        loaded = _load_for_executorch_from_buffer(program.buffer)
+        torch.testing.assert_close(loaded.forward((x,))[0], model(x.clone()))
+
+    def test_view_of_map_output(self) -> None:
+        class ViewOfMap(torch.nn.Module):
+            def forward(self, x, i):
+                return torch_map(lambda row, i: row + i, x, i).view(6) + 1
+
+        model = ViewOfMap()
+        inputs = (
+            torch.tensor([[1.0, 2.0, 3.0], [40.0, 50.0, 60.0]]),
+            torch.tensor([1]),
+        )
+        program = to_edge(export(model, inputs, strict=True)).to_executorch()
+        loaded = _load_for_executorch_from_buffer(program.buffer)
+        torch.testing.assert_close(loaded.forward(inputs)[0], model(*inputs))
+
+    def test_view_of_external_constant(self) -> None:
+        class ExternalWeight(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("table", torch.arange(6.0))
+
+            def forward(self, x):
+                return x + self.table.view(2, 3)
+
+        model = ExternalWeight()
+        x = torch.tensor([[1.0, 2.0, 3.0], [40.0, 50.0, 60.0]])
+        program = to_edge(export(model, (x,), strict=True)).to_executorch(
+            ExecutorchBackendConfig(external_constants=True)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            pte_path = Path(directory) / "program.pte"
+            pte_path.write_bytes(program.buffer)
+            program.write_tensor_data_to_file(directory)
+            data_files = program.tensor_data_filenames
+            self.assertEqual(len(data_files), 1)
+            method = (
+                Runtime.get()
+                .load_program(
+                    str(pte_path), data_path=str(Path(directory) / data_files[0])
+                )
+                .load_method("forward")
+            )
+            torch.testing.assert_close(method.execute((x,))[0], model(x))
+
+    def test_stacktrace_after_control_flow(self) -> None:
+        class AfterCond(torch.nn.Module):
+            def forward(self, x):
+                y = torch_cond(x.sum() > 0, lambda t: t + 1, lambda t: t - 1, (x,))
+                return torch.cumsum(y, 0)
+
+        model = AfterCond()
+        x = torch.tensor([[1.0, 2.0, 3.0], [40.0, 50.0, 60.0]])
+        program = to_edge(export(model, (x,), strict=True)).to_executorch(
+            ExecutorchBackendConfig(emit_stacktrace=True)
+        )
+        chain = program.executorch_program.execution_plan[0].chains[0]
+        self.assertEqual(len(chain.stacktrace), len(chain.instructions))
+        loaded = _load_for_executorch_from_buffer(program.buffer)
+        torch.testing.assert_close(loaded.forward((x,))[0], model(x))

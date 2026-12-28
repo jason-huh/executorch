@@ -457,3 +457,67 @@ class TestRemoveViewCopy(unittest.TestCase):
         self.assertFalse(any(n.target == memory.view for n in graph_module.graph.nodes))
         self.assertTrue(torch.equal(expected[0], actual[0]))
         self.assertTrue(torch.equal(expected[1], actual[1]))
+
+    def _assert_runtime_matches(
+        self, model: nn.Module, inputs: tuple, config: ExecutorchBackendConfig
+    ) -> None:
+        program = to_edge(
+            torch.export.export(model.eval(), inputs, strict=True)
+        ).to_executorch(config)
+        loaded = _load_for_executorch_from_buffer(program.buffer)
+        expected = model(*inputs)
+        actual = loaded.forward(inputs)
+        if not isinstance(expected, tuple):
+            expected = (expected,)
+        for got, want in zip(actual, expected):
+            torch.testing.assert_close(got, want)
+
+    def test_write_into_buffer_view_does_not_mutate_buffer(self) -> None:
+        class TestModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("table", torch.arange(6.0))
+
+            def forward(self, x, i):
+                return self.table.view(2, 3).index_put((i,), -x[0])
+
+        model = TestModel()
+        x = torch.tensor([[1.0, 2.0, 3.0], [40.0, 50.0, 60.0]])
+        program = to_edge(
+            torch.export.export(model, (x, torch.tensor([0])), strict=True)
+        ).to_executorch(ExecutorchBackendConfig(run_reinplace_pass=True))
+        loaded = _load_for_executorch_from_buffer(program.buffer)
+        for i in (0, 1):
+            inputs = (x, torch.tensor([i]))
+            torch.testing.assert_close(loaded.forward(inputs)[0], model(*inputs))
+
+    def test_later_view_keeps_copy_across_base_write(self) -> None:
+        class TestModel(nn.Module):
+            def forward(self, x, i):
+                y = torch.relu(x)
+                old = y.view(3, 2)
+                return y.index_put((i,), -x[0]), old.view(6)
+
+        self._assert_runtime_matches(
+            TestModel(),
+            (
+                torch.tensor([[1.0, 2.0, 3.0], [40.0, 50.0, 60.0]]),
+                torch.tensor([0]),
+            ),
+            ExecutorchBackendConfig(run_reinplace_pass=True),
+        )
+
+    def test_chained_written_views_keep_both_writes(self) -> None:
+        class TestModel(nn.Module):
+            def forward(self, x, i):
+                y = torch.relu(x).view(3, 2).index_put((i,), -x[0, :2])
+                return y.view(6).index_put((i + 4,), -x[0, :1])
+
+        self._assert_runtime_matches(
+            TestModel(),
+            (
+                torch.tensor([[1.0, 2.0, 3.0], [40.0, 50.0, 60.0]]),
+                torch.tensor([0]),
+            ),
+            ExecutorchBackendConfig(run_reinplace_pass=True),
+        )

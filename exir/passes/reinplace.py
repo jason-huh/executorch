@@ -8,6 +8,8 @@
 
 from typing import Any, Dict, FrozenSet, Iterable, Optional, Set, Tuple, Union
 
+import executorch.exir.memory as memory
+
 import torch
 from executorch.exir.dialects._ops import ops
 from executorch.exir.operator.convert import (
@@ -276,6 +278,44 @@ def _is_inplace_shape_dtype_compatible(
     return True
 
 
+def _storage_root(node: torch.fx.Node) -> torch.fx.Node:
+    view_ops = (
+        ops.edge.aten.view_copy.default,
+        torch.ops.aten.view_copy.default,
+        memory.view,
+    )
+    while (
+        node.op == "call_function"
+        and node.target in view_ops
+        and node.args
+        and isinstance(node.args[0], torch.fx.Node)
+    ):
+        node = node.args[0]
+    return node
+
+
+def _other_arg_aliases_mutated_input(
+    consuming_node: torch.fx.Node, mutated: torch.fx.Node
+) -> bool:
+    mutated_root = _storage_root(mutated)
+    skipped_mutated = False
+
+    def visit(arg: Any) -> bool:
+        nonlocal skipped_mutated
+        if isinstance(arg, torch.fx.Node):
+            # The mutated input itself is expected once. A second use reads
+            # the tensor that the in-place op would already have overwritten.
+            if not skipped_mutated and arg is mutated:
+                skipped_mutated = True
+                return False
+            return arg is mutated or _storage_root(arg) is mutated_root
+        if isinstance(arg, (list, tuple)):
+            return any(visit(item) for item in arg)
+        return False
+
+    return visit(consuming_node.args) or visit(tuple(consuming_node.kwargs.values()))
+
+
 def _is_safe_to_reinplace(
     node: torch.fx.Node,
     consuming_node: torch.fx.Node,
@@ -291,6 +331,11 @@ def _is_safe_to_reinplace(
     # otherwise the in-place op would have to broadcast-grow or change dtype,
     # which is invalid (e.g. add_(small, big), lt_(float, ...)).
     if not _is_inplace_shape_dtype_compatible(node, consuming_node):
+        return False
+    # The in-place form writes the mutated argument before it has finished
+    # reading the other operands. If another operand is the same tensor, or a
+    # view of it, the write changes a value the op still needs to read.
+    if _other_arg_aliases_mutated_input(consuming_node, node):
         return False
     # If its not an input then we can reinplace it
     if node not in inputs:
