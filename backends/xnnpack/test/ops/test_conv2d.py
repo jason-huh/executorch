@@ -25,6 +25,7 @@ from executorch.backends.xnnpack.partition.config.xnnpack_config import (
 from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
 from executorch.backends.xnnpack.quantizer.xnnpack_quantizer import (
     get_symmetric_quantization_config,
+    XNNPACKQuantizer,
 )
 from executorch.backends.xnnpack.quantizer.xnnpack_quantizer_utils import (
     QuantizationConfig,
@@ -36,9 +37,11 @@ from executorch.backends.xnnpack.test.tester.tester import (
     xnnpack_graphs,
     xnnpack_node_types,
 )
+from executorch.exir import to_edge_transform_and_lower
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.export.utils import is_fbcode
 from executorch.runtime import Runtime
+from torchao.quantization.pt2e.quantize_pt2e import convert_pt2e, prepare_pt2e
 
 
 class Conv2d(torch.nn.Module):
@@ -1398,6 +1401,51 @@ class TestConv2d(unittest.TestCase):
         model = Conv2dDQParallel()
         conv_count = sum(1 for m in model.modules() if type(m) is torch.nn.Conv2d)
         self._test_dq(model, conv_count)
+
+    def test_dq_conv2d_shared_1x1_input(self) -> None:
+        # convert_pt2e can leave one dynamic q/dq chain for both consumers.
+        # XNNPACK then rewrites a 1x1 stride-1 unpadded Conv2d as fully connected
+        # and sets per-pixel scales on that shared input, so the sibling 3x3
+        # reads the wrong values. Tester's Quantize stage duplicates the chain,
+        # so this case is built the same way as a user export.
+        class SharedDynamicQuantConvs(torch.nn.Module):
+            def __init__(self, stride: int):
+                super().__init__()
+                self.conv3x3 = torch.nn.Conv2d(8, 8, 3)
+                self.conv1x1 = torch.nn.Conv2d(8, 8, 1, stride)
+
+            def forward(self, x):
+                return self.conv3x3(x), self.conv1x1(x)
+
+        quant_config = get_symmetric_quantization_config(
+            is_per_channel=True,
+            is_dynamic=True,
+        )
+        torch.manual_seed(0)
+        inputs = (torch.randn(1, 8, 16, 16),)
+        for stride in (1, 2):
+            with self.subTest(stride=stride):
+                exported = torch.export.export(
+                    SharedDynamicQuantConvs(stride).eval(), inputs
+                ).module()
+                model = prepare_pt2e(
+                    exported, XNNPACKQuantizer().set_global(quant_config)
+                )
+                model(*inputs)
+                model = convert_pt2e(model)
+                program = to_edge_transform_and_lower(
+                    torch.export.export(model, inputs),
+                    partitioner=[XnnpackPartitioner()],
+                ).to_executorch()
+                method = (
+                    Runtime.get().load_program(program.buffer).load_method("forward")
+                )
+                expected = model(*inputs)
+                actual = method.execute(inputs)
+                for actual_out, expected_out in zip(actual, expected):
+                    self.assertTrue(
+                        torch.allclose(actual_out, expected_out, atol=5e-2, rtol=5e-2)
+                    )
 
     def test_dq_conv2d_transpose(self) -> None:
         model = Conv2d(

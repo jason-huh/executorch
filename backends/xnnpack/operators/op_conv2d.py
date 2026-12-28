@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from typing import cast, Dict, List
+from typing import cast, Dict, List, Optional
 
 import torch
 from executorch.backends.transforms import get_shape
@@ -13,16 +13,22 @@ from executorch.backends.xnnpack._passes.fuse_pad_into_conv_pass import (
     FusePadIntoConvPass,
 )
 from executorch.backends.xnnpack.operators.node_visitor import (
+    get_tensor_value,
     NodeVisitor,
     register_node_visitor,
 )
 from executorch.backends.xnnpack.operators.quant_params import QuantParams
 from executorch.backends.xnnpack.serialization.xnnpack_graph_schema import (
+    PerTokenDynamicQuant,
     XNNConv2d,
+    XNNConvert,
     XNNConvTranspose2d,
     XNNDepthwiseConv2d,
     XNNGraph,
+    XNNQuantizedTensorValue,
+    XNNTensorValue,
     XNode,
+    XValue,
 )
 from executorch.backends.xnnpack.utils.utils import check_or_raise, get_input_node
 
@@ -183,6 +189,18 @@ class Conv2d(NodeVisitor):
         kwargs["adjustment_width"] = output_padding[1]
         kwargs["flags"] = 0
 
+        kwargs["input1_id"] = self._maybe_privatize_dynamic_quant_input(
+            input_node,
+            input_quant_params,
+            kernel_node,
+            groups,
+            is_transpose,
+            is_depthwise_conv,
+            kwargs,
+            xnn_graph,
+            debug_handle,
+        )
+
         if is_depthwise_conv:
             conv_node_type = XNNDepthwiseConv2d
         elif is_transpose:
@@ -198,3 +216,112 @@ class Conv2d(NodeVisitor):
             output_min_max=output_min_max,
         )
         xnn_graph.xnodes.append(ser_node)
+
+    def _maybe_privatize_dynamic_quant_input(
+        self,
+        input_node: torch.fx.Node,
+        input_quant_params: Optional[QuantParams],
+        kernel_node: torch.fx.Node,
+        groups: int,
+        is_transpose: bool,
+        is_depthwise_conv: bool,
+        kwargs: Dict,
+        xnn_graph: XNNGraph,
+        debug_handle: int,
+    ) -> int:
+        input_id = kwargs["input1_id"]
+        if (
+            is_transpose
+            or is_depthwise_conv
+            or input_quant_params is None
+            or not input_quant_params.is_dynamic
+            or len(input_node.users) <= 1
+            or not self._rewritten_as_fully_connected(kernel_node, groups, kwargs)
+        ):
+            return input_id
+        # xnn_define_convolution_2d rewrites this 1x1 as fully connected and
+        # sets num_nonbatch_dims=1 on the input value. A sibling consumer of
+        # the same dynamically quantized tensor still needs one scale per image.
+        return self._define_private_dynamic_quant_input(
+            input_id,
+            xnn_graph,
+            debug_handle,
+            input_quant_params.num_nonbatch_dims,
+        )
+
+    @staticmethod
+    def _rewritten_as_fully_connected(
+        kernel_node: torch.fx.Node,
+        groups: int,
+        kwargs: Dict,
+    ) -> bool:
+        # Matches the rewrite in XNNPACK xnn_define_convolution_2d.
+        padding = (
+            kwargs["padding_top"]
+            | kwargs["padding_right"]
+            | kwargs["padding_bottom"]
+            | kwargs["padding_left"]
+        )
+        unit_subsampling = (
+            kwargs["subsampling_height"] | kwargs["subsampling_width"]
+        ) == 1
+        kernel_size = kwargs["kernel_height"] * kwargs["kernel_width"]
+        filter_dtype = kernel_node.meta["val"].dtype
+        return (
+            groups == 1
+            and kernel_size == 1
+            and unit_subsampling
+            and padding == 0
+            and filter_dtype != torch.bfloat16
+            and kwargs["group_input_channels"] + kwargs["group_output_channels"] > 2
+        )
+
+    @staticmethod
+    def _define_private_dynamic_quant_input(
+        shared_id: int,
+        xnn_graph: XNNGraph,
+        debug_handle: int,
+        num_nonbatch_dims: int,
+    ) -> int:
+        convert_input_id = None
+        for ser_node in xnn_graph.xnodes:
+            node_union = ser_node.xnode_union
+            if isinstance(node_union, XNNConvert) and node_union.output_id == shared_id:
+                convert_input_id = node_union.input_id
+                break
+        check_or_raise(
+            convert_input_id is not None,
+            "Expected a convert into the shared dynamically quantized conv input",
+        )
+
+        shared_value = get_tensor_value(xnn_graph.xvalues[shared_id])
+        new_id = len(xnn_graph.xvalues)
+        xnn_graph.xvalues.append(
+            XValue(
+                xvalue_union=XNNQuantizedTensorValue(
+                    tensor_value=XNNTensorValue(
+                        datatype=shared_value.datatype,
+                        num_dims=shared_value.num_dims,
+                        dims=list(shared_value.dims),
+                        constant_buffer_idx=0,
+                        external_id=XNN_INVALID_VALUE_ID,
+                        flags=0,
+                        id_out=new_id,
+                    ),
+                    quant_params=PerTokenDynamicQuant(
+                        num_nonbatch_dims=num_nonbatch_dims
+                    ),
+                )
+            )
+        )
+        xnn_graph.xnodes.append(
+            XNode(
+                xnode_union=XNNConvert(
+                    input_id=convert_input_id,
+                    output_id=new_id,
+                    flags=0,
+                ),
+                debug_handle=debug_handle,
+            )
+        )
+        return new_id
