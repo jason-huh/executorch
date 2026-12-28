@@ -80,7 +80,9 @@ def get_tensor_value(xvalue: XValue) -> XNNTensorValue:
         return q_tensor.tensor_value
 
 
-ConstantIds = Dict[Tuple[torch.fx.Node, XNNDatatype, bool, bool, int], int]
+# Constant node, serialized dtype, NHWC, swapped conv weights, groups, and
+# quantization. Shared int8 constants can need a distinct value per scale or layout.
+ConstantIds = Dict[Tuple, int]
 
 
 class NodeVisitor:
@@ -426,23 +428,33 @@ class NodeVisitor:
         convert_to_nhwc |= tensor.meta.get(
             ChannelsLastTaggedReshapePass.XNN_NHWC_NODE, False
         )
-        # A regular constant can have several physical encodings in the same
-        # subgraph, such as an OHWI filter and an NCHW operand. Reuse the ID
-        # for the requested encoding before reading or serializing its data.
+        # A constant can have several encodings in the same subgraph, such as an
+        # OHWI filter and an NCHW operand, or one int8 buffer with two scales.
+        # Reuse the ID only for the requested encoding.
         dtype = None
         constant_key = None
+        constant_node = None
         if (
             quant_params is None
             and tensor.op in ("placeholder", "get_attr")
             and is_param_node(self.exported_program, tensor)
         ):
-            dtype = self.get_serialized_dtype(None, tensor, force_fp32)
+            constant_node = tensor
+        elif (
+            quant_params is not None
+            and quant_params.dtype != torch.int32
+            and is_param_node(self.exported_program, quant_params.q_input)
+        ):
+            constant_node = quant_params.q_input
+        if constant_node is not None:
+            dtype = self.get_serialized_dtype(quant_params, tensor, force_fp32)
             constant_key = (
-                tensor,
+                constant_node,
                 dtype,
                 convert_to_nhwc,
                 swap_in_out_for_weights,
                 groups,
+                self._quant_params_key(quant_params),
             )
             if constant_key in self._constant_ids:
                 vals_to_ids[tensor] = self._constant_ids[constant_key]
@@ -536,6 +548,31 @@ class NodeVisitor:
             self._constant_ids[constant_key] = id_out
         if quant_params is not None:
             vals_to_ids[quant_params.q_input] = id_out
+
+    @staticmethod
+    def _quant_params_key(
+        quant_params: Optional[QuantParams],
+    ) -> Optional[Tuple]:
+        if quant_params is None:
+            return None
+
+        def _hashable(value):
+            if isinstance(value, torch.Tensor):
+                return tuple(value.detach().reshape(-1).tolist())
+            return value
+
+        return (
+            _hashable(quant_params.scale),
+            _hashable(quant_params.zp),
+            quant_params.axis,
+            quant_params.dtype,
+            quant_params.qmin,
+            quant_params.qmax,
+            quant_params.per_channel,
+            quant_params.per_channel_group,
+            quant_params.group_size,
+            quant_params.is_dynamic,
+        )
 
     @staticmethod
     def convert_to_qc4w(inp: torch.Tensor) -> torch.Tensor:
