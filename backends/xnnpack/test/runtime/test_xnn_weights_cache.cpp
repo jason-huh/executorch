@@ -1160,7 +1160,7 @@ TEST_F(XNNWeightsCacheTest, LoadPackedCache_RejectsV1Format) {
   ::unlink(cache_path.c_str());
 }
 
-// Verify save_packed_index writes the schema version 2 footer and embeds a
+// Verify save_packed_index writes the schema version 3 footer and embeds a
 // 4-byte seed field in each entry record. Guards against future refactors
 // silently dropping the seed write.
 TEST_F(XNNWeightsCacheTest, SavePackedIndex_EntryFormatIncludesSeed) {
@@ -1203,7 +1203,7 @@ TEST_F(XNNWeightsCacheTest, SavePackedIndex_EntryFormatIncludesSeed) {
   uint32_t magic = read_le_u32(footer + 12);
   uint32_t version = read_le_u32(footer + 16);
   EXPECT_EQ(magic, 0x58505743u);
-  EXPECT_EQ(version, 2u);
+  EXPECT_EQ(version, 3u);
 
   // Walk first entry:
   // [name_len:u32][name][file_offset:u64][data_size:u64][seed:u32]

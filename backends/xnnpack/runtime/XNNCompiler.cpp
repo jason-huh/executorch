@@ -188,7 +188,8 @@ Result<const uint8_t*> getConstantDataPtr(
     const NamedDataMap* named_data_map,
     std::vector<FreeableBuffer>& freeable_buffers,
     XNNWeightsCache* weights_cache,
-    bool use_weight_cache) {
+    bool use_weight_cache,
+    const std::string& cache_qualifier = "") {
   if (buffer_idx) {
     if (!constant_data_ptr) {
       // TODO(T172265611): Remove constant_buffer in flatbuffer path after BC
@@ -249,7 +250,7 @@ Result<const uint8_t*> getConstantDataPtr(
         const std::string& data_name = constant_data_offset->named_key()->str();
         if (use_weight_cache) {
           Result<const uint8_t*> data_ptr =
-              weights_cache->load_unpacked_data(data_name);
+              weights_cache->load_unpacked_data(data_name, cache_qualifier);
           if (!data_ptr.ok()) {
             ET_LOG(Error, "Failed to load weights from cache");
             return data_ptr.error();
@@ -286,7 +287,8 @@ Result<const uint8_t*> getConstantDataPtr(
     const NamedDataMap* named_data_map,
     std::vector<FreeableBuffer>& freeable_buffers,
     XNNWeightsCache* weights_cache,
-    bool use_weight_cache) {
+    bool use_weight_cache,
+    const std::string& cache_qualifier) {
   return getConstantDataPtr(
       tensor_value->constant_buffer_idx(),
       flatbuffer_graph,
@@ -295,7 +297,67 @@ Result<const uint8_t*> getConstantDataPtr(
       named_data_map,
       freeable_buffers,
       weights_cache,
-      use_weight_cache);
+      use_weight_cache,
+      cache_qualifier);
+}
+
+std::string cacheQualifier(
+    const fb_xnnpack::XNNTensorValue* tensor_value,
+    const fb_xnnpack::XNNQuantizedTensorValue* qtensor_value) {
+  std::string qualifier =
+      std::to_string(static_cast<int>(tensor_value->datatype()));
+  qualifier.push_back('|');
+  if (tensor_value->dims() != nullptr) {
+    for (flatbuffers::uoffset_t i = 0; i < tensor_value->dims()->size(); ++i) {
+      if (i != 0) {
+        qualifier.push_back(',');
+      }
+      qualifier += std::to_string(tensor_value->dims()->Get(i));
+    }
+  }
+  if (qtensor_value == nullptr) {
+    return qualifier;
+  }
+  qualifier.push_back('|');
+  qualifier +=
+      std::to_string(static_cast<int>(qtensor_value->quant_params_type()));
+  switch (qtensor_value->quant_params_type()) {
+    case fb_xnnpack::XNNQuantParams::PerTensorQuant: {
+      auto qparams = qtensor_value->quant_params_as_PerTensorQuant();
+      qualifier.push_back('|');
+      qualifier += std::to_string(qparams->scale());
+      qualifier.push_back('|');
+      qualifier += std::to_string(qparams->zero_point());
+      break;
+    }
+    case fb_xnnpack::XNNQuantParams::PerChannelQuant: {
+      auto qparams = qtensor_value->quant_params_as_PerChannelQuant();
+      qualifier.push_back('|');
+      qualifier += std::to_string(qparams->channel_dim());
+      qualifier.push_back('|');
+      qualifier += std::to_string(qparams->scale_buffer_idx());
+      if (qparams->scale() != nullptr) {
+        for (flatbuffers::uoffset_t i = 0; i < qparams->scale()->size(); ++i) {
+          qualifier.push_back(',');
+          qualifier += std::to_string(qparams->scale()->Get(i));
+        }
+      }
+      break;
+    }
+    case fb_xnnpack::XNNQuantParams::PerChannelGroupQuant: {
+      auto qparams = qtensor_value->quant_params_as_PerChannelGroupQuant();
+      qualifier.push_back('|');
+      qualifier += std::to_string(qparams->group_size());
+      qualifier.push_back('|');
+      qualifier += std::to_string(qparams->scale_buffer_idx());
+      qualifier.push_back('|');
+      qualifier += std::to_string(qparams->num_scales());
+      break;
+    }
+    default:
+      break;
+  }
+  return qualifier;
 }
 
 /**
@@ -372,7 +434,8 @@ Error defineTensor(
       named_data_map,
       freeable_buffers,
       weights_cache,
-      use_weight_cache);
+      use_weight_cache,
+      cacheQualifier(tensor_value, qtensor_value));
   if (!buffer_result.ok()) {
     return buffer_result.error();
   }

@@ -18,6 +18,7 @@
 #endif
 #include <xnnpack.h>
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <new>
@@ -247,6 +248,7 @@ Error XNNWeightsCache::initialize_for_runtime(
   }
   unpacked_data_.clear();
   unpacked_data_to_name_.clear();
+  cache_name_to_unpacked_.clear();
 
 #ifndef _WIN32
   if (packed_cache_path_.empty() || packed_file_fd_ >= 0) {
@@ -363,6 +365,7 @@ Result<std::vector<std::string>> XNNWeightsCache::finalize_for_runtime() {
   }
   unpacked_data_.clear();
   unpacked_data_to_name_.clear();
+  cache_name_to_unpacked_.clear();
 
   std::vector<std::string> packed_data_names;
   // update the reference count of all the packed data
@@ -406,7 +409,15 @@ Result<std::vector<std::string>> XNNWeightsCache::finalize_for_runtime() {
 }
 
 Result<const uint8_t*> XNNWeightsCache::load_unpacked_data(
-    const std::string& name) {
+    const std::string& name,
+    const std::string& cache_qualifier) {
+  const std::string cache_name =
+      cache_qualifier.empty() ? name : name + "#" + cache_qualifier;
+  auto cached = cache_name_to_unpacked_.find(cache_name);
+  if (cached != cache_name_to_unpacked_.end()) {
+    return cached->second;
+  }
+
   Result<FreeableBuffer> named_data = named_data_map_->get_data(name.c_str());
   if (!named_data.ok()) {
     ET_LOG(Error, "Failed to load constant data for key %s", name.c_str());
@@ -414,8 +425,19 @@ Result<const uint8_t*> XNNWeightsCache::load_unpacked_data(
   }
   const uint8_t* data_pointer =
       static_cast<const uint8_t*>(named_data.get().data());
+  const size_t data_size = named_data.get().size();
   unpacked_data_.push_back(std::move(named_data.get()));
-  unpacked_data_to_name_[data_pointer] = name;
+
+  auto existing = unpacked_data_to_name_.find(data_pointer);
+  if (existing != unpacked_data_to_name_.end() &&
+      existing->second != cache_name) {
+    auto copy = std::make_unique<uint8_t[]>(data_size);
+    std::memcpy(copy.get(), data_pointer, data_size);
+    data_pointer = copy.get();
+    unpacked_data_copies_.push_back(std::move(copy));
+  }
+  unpacked_data_to_name_[data_pointer] = cache_name;
+  cache_name_to_unpacked_[cache_name] = data_pointer;
   return data_pointer;
 }
 
