@@ -35,8 +35,8 @@ def _saved_cache_entry_names(path):
     index_start, count, magic, version = struct.unpack_from(
         "<QIII", data, len(data) - 20
     )
-    if (magic, version) != (0x58505743, 2):
-        raise ValueError(f"Not a version 2 cache file: {magic:#x}, {version}")
+    if (magic, version) != (0x58505743, 4):
+        raise ValueError(f"Not a version 4 cache file: {magic:#x}, {version}")
     names, cursor = [], index_start
     for _ in range(count):
         (length,) = struct.unpack_from("<I", data, cursor)
@@ -467,3 +467,34 @@ class TestXnnpackPartitioner(unittest.TestCase):
             names = _saved_cache_entry_names(path)
         # A weight packed with its bias is saved under both names joined.
         self.assertTrue(any(".fp32" in name for name in names), names)
+
+    def test_weights_cache_keeps_swapped_linear_shapes_apart(self):
+        """
+        Two float linears can share weight bytes and swap input/output sizes.
+        The weights cache must pack each shape separately.
+        """
+        model = torch.nn.Sequential(
+            torch.nn.Linear(4, 8, bias=False), torch.nn.Linear(8, 4, bias=False)
+        ).eval()
+        for layer in model:
+            torch.nn.init.constant_(layer.weight, 0.25)
+
+        inputs = (torch.randn(2, 4),)
+        buffer = (
+            to_edge_transform_and_lower(
+                export(model, inputs), partitioner=[XnnpackPartitioner()]
+            )
+            .to_executorch()
+            .buffer
+        )
+        expected = model(*inputs)
+        for cache in (False, True):
+            method = (
+                Runtime.get()
+                .load_program(
+                    buffer,
+                    backend_options={"XnnpackBackend": {"weight_cache_enabled": cache}},
+                )
+                .load_method("forward")
+            )
+            torch.testing.assert_close(method.execute(inputs)[0], expected)

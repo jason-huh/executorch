@@ -160,7 +160,17 @@ class XNNWeightsCache {
    * @param[in] name The name of the data to load
    * @param[out] out the pointer to the unpacked data that was loaded
    */
-  Result<const uint8_t*> load_unpacked_data(const std::string& name);
+  Result<const uint8_t*> load_unpacked_data(
+      const std::string& name,
+      const std::string& cache_qualifier = "");
+
+  /**
+   * Appends `suffix` to the cache name of a buffer from load_unpacked_data,
+   * so packings that differ in the consuming node's quantization get separate
+   * entries. Call once per node that packs the buffer; if nodes disagree on
+   * the suffix, the buffer loses its name and each node packs it unnamed.
+   */
+  void qualify_unpacked_name(const void* data_ptr, const std::string& suffix);
 
   /**
    * Deletes the packed data associated with the names given.
@@ -242,7 +252,12 @@ class XNNWeightsCache {
   // v2: per-entry seed added — old v1 files don't carry seeds and would
   // load with seed=0, mismatching every fresh look_up with a non-zero
   // seed, causing a stampede of re-packs. Reject v1 outright.
-  static constexpr uint32_t kCacheVersion = 2;
+  // v4: packed names include tensor layout, weight quantization (including
+  // groupwise scale values), and the consuming node's input/output
+  // quantization. v2 names would miss or collide. Version 3 is used by open
+  // PR #24110 for a related but not identical qualifier, so this branch uses
+  // 4 to keep the two cache files from being loaded as interchangeable.
+  static constexpr uint32_t kCacheVersion = 4;
   bool load_packed_cache();
   void reset_for_fresh_write();
   void release_entry(void* packed_data_ptr);
@@ -266,6 +281,10 @@ class XNNWeightsCache {
       packed_pointer_to_container_;
   // Vector hodling list of unpacked freeable buffers
   std::vector<FreeableBuffer> unpacked_data_;
+  // Cache name to the unpacked pointer that XNNPACK should pack.
+  std::unordered_map<std::string, const uint8_t*> cache_name_to_unpacked_;
+  // Map of unpacked pointers to the suffix qualify_unpacked_name applied.
+  std::unordered_map<const void*, std::string> unpacked_data_to_qualifier_;
   // xnnpack's weight cache provider. Value-initialized so that a callback
   // added to it in a newer XNNPACK stays null until this class sets it.
   xnn_weights_cache_provider weights_cache_{};

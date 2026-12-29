@@ -13,7 +13,9 @@
 #include <executorch/runtime/executor/pte_data_map.h>
 #include <xnnpack.h>
 #include <cinttypes>
+#include <cstdio>
 #include <initializer_list>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -180,6 +182,237 @@ payload (deprecated) or via offsets to the constant_data_ptr.
 Failures are returned as an Error, and the successful value may be nullptr
 when the tensor has no associated constant data.
 */
+std::string hashBytesHex(const void* data, size_t size) {
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  uint64_t hash = 14695981039346656037ULL;
+  for (size_t i = 0; i < size; i++) {
+    hash ^= bytes[i];
+    hash *= 1099511628211ULL;
+  }
+  char out[17];
+  snprintf(out, sizeof(out), "%016llx", static_cast<unsigned long long>(hash));
+  return std::string(out);
+}
+
+std::string constantDataName(GraphPtr flatbuffer_graph, uint32_t buffer_idx) {
+  auto* cd = flatbuffer_graph->constant_data();
+  if (cd == nullptr || buffer_idx >= cd->size()) {
+    return "";
+  }
+  ConstantDataOffsetPtr entry = cd->Get(buffer_idx);
+  if (entry == nullptr || entry->named_key() == nullptr) {
+    return "";
+  }
+  return entry->named_key()->str();
+}
+
+std::string scaleIdentity(
+    GraphPtr flatbuffer_graph,
+    uint32_t scale_buffer_idx,
+    const void* scales,
+    size_t scales_size) {
+  if (scale_buffer_idx != 0) {
+    std::string name = constantDataName(flatbuffer_graph, scale_buffer_idx);
+    if (!name.empty()) {
+      return name;
+    }
+    return "buf:" + std::to_string(scale_buffer_idx);
+  }
+  if (scales == nullptr || scales_size == 0) {
+    return "none";
+  }
+  return hashBytesHex(scales, scales_size);
+}
+
+std::string tensorCacheQualifier(
+    GraphPtr flatbuffer_graph,
+    const fb_xnnpack::XNNTensorValue* tensor_value,
+    const fb_xnnpack::XNNQuantizedTensorValue* qtensor_value) {
+  std::string qualifier =
+      std::to_string(static_cast<int>(tensor_value->datatype()));
+  qualifier.push_back('|');
+  if (tensor_value->dims() != nullptr) {
+    for (flatbuffers::uoffset_t i = 0; i < tensor_value->dims()->size(); ++i) {
+      if (i != 0) {
+        qualifier.push_back('x');
+      }
+      qualifier += std::to_string(tensor_value->dims()->Get(i));
+    }
+  }
+  if (qtensor_value == nullptr) {
+    return qualifier;
+  }
+  qualifier.push_back('|');
+  qualifier +=
+      std::to_string(static_cast<int>(qtensor_value->quant_params_type()));
+  switch (qtensor_value->quant_params_type()) {
+    case fb_xnnpack::XNNQuantParams::PerTensorQuant: {
+      auto qparams = qtensor_value->quant_params_as_PerTensorQuant();
+      const float scale = qparams->scale();
+      qualifier.push_back('|');
+      qualifier += hashBytesHex(&scale, sizeof(scale));
+      qualifier.push_back('|');
+      qualifier += std::to_string(qparams->zero_point());
+      break;
+    }
+    case fb_xnnpack::XNNQuantParams::PerChannelQuant: {
+      auto qparams = qtensor_value->quant_params_as_PerChannelQuant();
+      const float* scales =
+          qparams->scale() != nullptr ? qparams->scale()->data() : nullptr;
+      size_t scales_size = qparams->scale() != nullptr
+          ? qparams->scale()->size() * sizeof(float)
+          : 0;
+      qualifier.push_back('|');
+      qualifier += std::to_string(qparams->channel_dim());
+      qualifier.push_back('|');
+      qualifier += scaleIdentity(
+          flatbuffer_graph, qparams->scale_buffer_idx(), scales, scales_size);
+      break;
+    }
+    case fb_xnnpack::XNNQuantParams::PerChannelGroupQuant: {
+      auto qparams = qtensor_value->quant_params_as_PerChannelGroupQuant();
+      const void* scales = nullptr;
+      size_t scales_size = 0;
+      if (qparams->scale() != nullptr) {
+        scales = qparams->scale()->data();
+        scales_size = qparams->scale()->size() * sizeof(float);
+      }
+      qualifier.push_back('|');
+      qualifier += std::to_string(qparams->group_size());
+      qualifier.push_back('|');
+      qualifier += std::to_string(qparams->channel_dim());
+      qualifier.push_back('|');
+      qualifier += scaleIdentity(
+          flatbuffer_graph, qparams->scale_buffer_idx(), scales, scales_size);
+      break;
+    }
+    default:
+      break;
+  }
+  return qualifier;
+}
+
+struct KernelNaming {
+  const void* data = nullptr;
+  std::string qualifier;
+};
+struct CacheNamingContext {
+  XNNWeightsCache* weights_cache = nullptr;
+  bool use_weight_cache = false;
+  std::unordered_map<uint32_t, KernelNaming> value_data;
+  std::unordered_map<uint32_t, const fb_xnnpack::XValue*> values;
+};
+
+std::string activationQuantSuffix(const fb_xnnpack::XValue* value) {
+  if (value == nullptr ||
+      value->xvalue_union_type() !=
+          fb_xnnpack::XValueUnion::XNNQuantizedTensorValue) {
+    return "f";
+  }
+  auto q = value->xvalue_union_as_XNNQuantizedTensorValue();
+  switch (q->quant_params_type()) {
+    case fb_xnnpack::XNNQuantParams::PerTensorQuant: {
+      auto p = q->quant_params_as_PerTensorQuant();
+      const float scale = p->scale();
+      return hashBytesHex(&scale, sizeof(scale)) + ":" +
+          std::to_string(p->zero_point());
+    }
+    case fb_xnnpack::XNNQuantParams::PerTokenDynamicQuant:
+      return "dyn";
+    default:
+      return "q";
+  }
+}
+
+void qualifyPackedKernel(
+    const CacheNamingContext& ctx,
+    uint32_t filter_id,
+    uint32_t input_id,
+    uint32_t output_id,
+    const std::string& geometry) {
+  auto data = ctx.value_data.find(filter_id);
+  auto filter = ctx.values.find(filter_id);
+  if (data == ctx.value_data.end() || filter == ctx.values.end() ||
+      filter->second->xvalue_union_type() !=
+          fb_xnnpack::XValueUnion::XNNQuantizedTensorValue) {
+    return;
+  }
+  auto in = ctx.values.find(input_id);
+  auto out = ctx.values.find(output_id);
+  std::string suffix = geometry + "|io:" +
+      activationQuantSuffix(in == ctx.values.end() ? nullptr : in->second) +
+      "/" +
+      activationQuantSuffix(out == ctx.values.end() ? nullptr : out->second);
+  ctx.weights_cache->qualify_unpacked_name(data->second.data, suffix);
+}
+
+struct PackingNodeIds {
+  uint32_t filter_id;
+  uint32_t bias_id;
+  uint32_t input_id;
+  uint32_t output_id;
+  std::string geometry;
+};
+
+template <typename ConvNode>
+std::string packingGeometry(const ConvNode* n, bool with_strides) {
+  std::string geometry = "|g:" + std::to_string(n->groups()) + ":" +
+      std::to_string(n->group_input_channels()) + ":" +
+      std::to_string(n->group_output_channels());
+  if (with_strides) {
+    geometry += "|s:" + std::to_string(n->subsampling_height()) + "x" +
+        std::to_string(n->subsampling_width());
+  }
+  return geometry;
+}
+
+std::optional<PackingNodeIds> getPackingNodeIds(NodePtr node) {
+  auto type = node->xnode_union_type();
+  if (type == fb_xnnpack::XNodeUnion::XNNFullyConnected) {
+    auto n = node->xnode_union_as_XNNFullyConnected();
+    return PackingNodeIds{
+        n->filter_id(), n->bias_id(), n->input1_id(), n->output_id(), ""};
+  }
+  if (type == fb_xnnpack::XNodeUnion::XNNConv2d) {
+    auto n = node->xnode_union_as_XNNConv2d();
+    return PackingNodeIds{
+        n->filter_id(),
+        n->bias_id(),
+        n->input1_id(),
+        n->output_id(),
+        packingGeometry(n, false)};
+  }
+  if (type == fb_xnnpack::XNodeUnion::XNNDepthwiseConv2d) {
+    auto n = node->xnode_union_as_XNNDepthwiseConv2d();
+    return PackingNodeIds{
+        n->filter_id(),
+        n->bias_id(),
+        n->input1_id(),
+        n->output_id(),
+        packingGeometry(n, false)};
+  }
+  if (type == fb_xnnpack::XNodeUnion::XNNConvTranspose2d) {
+    auto n = node->xnode_union_as_XNNConvTranspose2d();
+    return PackingNodeIds{
+        n->filter_id(),
+        n->bias_id(),
+        n->input1_id(),
+        n->output_id(),
+        packingGeometry(n, true)};
+  }
+  return std::nullopt;
+}
+
+void qualifyPackedNodeKernel(const CacheNamingContext& ctx, NodePtr node) {
+  if (!ctx.use_weight_cache || ctx.weights_cache == nullptr) {
+    return;
+  }
+  if (auto ids = getPackingNodeIds(node)) {
+    qualifyPackedKernel(
+        ctx, ids->filter_id, ids->input_id, ids->output_id, ids->geometry);
+  }
+}
+
 Result<const uint8_t*> getConstantDataPtr(
     uint32_t buffer_idx,
     GraphPtr flatbuffer_graph,
@@ -188,7 +421,8 @@ Result<const uint8_t*> getConstantDataPtr(
     const NamedDataMap* named_data_map,
     std::vector<FreeableBuffer>& freeable_buffers,
     XNNWeightsCache* weights_cache,
-    bool use_weight_cache) {
+    bool use_weight_cache,
+    const std::string& cache_qualifier = "") {
   if (buffer_idx) {
     if (!constant_data_ptr) {
       // TODO(T172265611): Remove constant_buffer in flatbuffer path after BC
@@ -249,7 +483,7 @@ Result<const uint8_t*> getConstantDataPtr(
         const std::string& data_name = constant_data_offset->named_key()->str();
         if (use_weight_cache) {
           Result<const uint8_t*> data_ptr =
-              weights_cache->load_unpacked_data(data_name);
+              weights_cache->load_unpacked_data(data_name, cache_qualifier);
           if (!data_ptr.ok()) {
             ET_LOG(Error, "Failed to load weights from cache");
             return data_ptr.error();
@@ -286,7 +520,8 @@ Result<const uint8_t*> getConstantDataPtr(
     const NamedDataMap* named_data_map,
     std::vector<FreeableBuffer>& freeable_buffers,
     XNNWeightsCache* weights_cache,
-    bool use_weight_cache) {
+    bool use_weight_cache,
+    const std::string& cache_qualifier) {
   return getConstantDataPtr(
       tensor_value->constant_buffer_idx(),
       flatbuffer_graph,
@@ -295,7 +530,8 @@ Result<const uint8_t*> getConstantDataPtr(
       named_data_map,
       freeable_buffers,
       weights_cache,
-      use_weight_cache);
+      use_weight_cache,
+      cache_qualifier);
 }
 
 /**
@@ -316,7 +552,8 @@ Error defineTensor(
     const NamedDataMap* named_data_map,
     std::vector<FreeableBuffer>& freeable_buffers,
     XNNWeightsCache* weights_cache,
-    bool use_weight_cache) {
+    bool use_weight_cache,
+    CacheNamingContext& cache_naming) {
   const fb_xnnpack::XNNTensorValue* tensor_value = nullptr;
   const fb_xnnpack::XNNQuantizedTensorValue* qtensor_value = nullptr;
 
@@ -372,7 +609,10 @@ Error defineTensor(
       named_data_map,
       freeable_buffers,
       weights_cache,
-      use_weight_cache);
+      use_weight_cache,
+      use_weight_cache
+          ? tensorCacheQualifier(flatbuffer_graph, tensor_value, qtensor_value)
+          : "");
   if (!buffer_result.ok()) {
     return buffer_result.error();
   }
@@ -674,6 +914,11 @@ Error defineTensor(
 
   // map serialized id to newly generated id
   remapped_ids.emplace(std::make_pair(tensor_value->id_out(), id));
+  if (cache_naming.use_weight_cache && buffer_ptr != nullptr) {
+    cache_naming.value_data[tensor_value->id_out()] = {
+        buffer_ptr,
+        tensorCacheQualifier(flatbuffer_graph, tensor_value, qtensor_value)};
+  }
 
   // Add external ids to either list of input or output ids
   if (tensor_value->flags() & XNN_VALUE_FLAG_EXTERNAL_INPUT) {
@@ -2636,6 +2881,16 @@ ET_NODISCARD Error XNNCompiler::compileModel(
   std::vector<uint32_t> input_ids;
   std::vector<uint32_t> output_ids;
   Error err = Error::Ok;
+
+  CacheNamingContext cache_naming;
+  cache_naming.weights_cache = weights_cache;
+  cache_naming.use_weight_cache = options.use_weight_cache;
+  if (options.use_weight_cache) {
+    for (auto value : *flatbuffer_graph->xvalues()) {
+      cache_naming.values[getSerializedValueId(value)] = value;
+    }
+  }
+
   for (auto value : *flatbuffer_graph->xvalues()) {
     size_t prev_buffers = unpacked_buffers.size();
     // With the weights cache the buffers land in the cache rather than in
@@ -2655,7 +2910,8 @@ ET_NODISCARD Error XNNCompiler::compileModel(
         named_data_map,
         unpacked_buffers,
         weights_cache,
-        options.use_weight_cache);
+        options.use_weight_cache,
+        cache_naming);
 
     if (err != Error::Ok) {
       return err;
@@ -2678,6 +2934,7 @@ ET_NODISCARD Error XNNCompiler::compileModel(
   }
 
   for (auto node : *flatbuffer_graph->xnodes()) {
+    qualifyPackedNodeKernel(cache_naming, node);
     err = getDefineNodeFunc(node->xnode_union_type())(
         subgraph.get(), remapped_ids, node, flatbuffer_graph);
     if (err != Error::Ok) {

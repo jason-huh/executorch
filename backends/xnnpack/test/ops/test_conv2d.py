@@ -418,6 +418,44 @@ class TestConv2d(unittest.TestCase):
                     .run_method_and_compare_outputs(inputs=inputs, atol=0.01, rtol=0.01)
                 )
 
+    def test_qs8_conv2d_shared_weight_with_add(self):
+        # The same int8 buffer is an OHWI convolution filter and an NCHW addend,
+        # each with its own dequant scale.
+        q = torch.ops.quantized_decomposed
+
+        def int8(x, scale):
+            args = (scale, 0, -128, 127, torch.int8)
+            return q.dequantize_per_tensor(q.quantize_per_tensor(x, *args), *args)
+
+        class ConvThenAdd(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                weight = torch.randint(-127, 128, (4, 3, 3, 3), dtype=torch.int8)
+                self.register_buffer("weight", weight)
+
+            def forward(self, x):
+                weight = q.dequantize_per_tensor(
+                    self.weight, 2**-7, 0, -127, 127, torch.int8
+                )
+                y = int8(torch.nn.functional.conv2d(int8(x, 2**-5), weight), 2**-4)
+                addend = q.dequantize_per_tensor(
+                    self.weight, 2**-6, 0, -127, 127, torch.int8
+                )
+                return y + addend.view(1, 4, 3, 9)
+
+        torch.manual_seed(0)
+        model = ConvThenAdd().eval()
+        inputs = (torch.randn(1, 3, 5, 11),)
+        (
+            Tester(model, inputs)
+            .export()
+            .to_edge_transform_and_lower()
+            .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs()
+        )
+
     def test_bf16_conv2d_fallback(self):
         for transpose, enable_bf16 in ((False, False), (True, True)):
             with self.subTest(transpose=transpose, enable_bf16=enable_bf16):

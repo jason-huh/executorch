@@ -929,6 +929,40 @@ class TestLinear(unittest.TestCase):
                 .run_method_and_compare_outputs()
             )
 
+    def test_qs8_linear_shared_weight_different_scales(self):
+        # One int8 weight dequantized with two scales needs two XNNPACK values.
+        q = torch.ops.quantized_decomposed
+
+        def int8(x, scale):
+            args = (scale, 0, -128, 127, torch.int8)
+            return q.dequantize_per_tensor(q.quantize_per_tensor(x, *args), *args)
+
+        class TwoScales(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                weight = torch.randint(-127, 128, (8, 8), dtype=torch.int8)
+                self.register_buffer("weight", weight)
+
+            def linear(self, x, scale):
+                weight = q.dequantize_per_tensor(
+                    self.weight, scale, 0, -127, 127, torch.int8
+                )
+                return int8(torch.nn.functional.linear(int8(x, 2**-5), weight), 2**-4)
+
+            def forward(self, x):
+                return self.linear(x, 2**-9), self.linear(x, 2**-8)
+
+        torch.manual_seed(0)
+        (
+            Tester(TwoScales().eval(), (torch.randn(4, 8),))
+            .export()
+            .to_edge_transform_and_lower()
+            .check_count({"torch.ops.higher_order.executorch_call_delegate": 1})
+            .to_executorch()
+            .serialize()
+            .run_method_and_compare_outputs()
+        )
+
     def test_qs8_linear_float_output(self):
         # XNNPACK leaves out a quantized linear whose output is not quantized. The
         # quantize and dequantize of its input then run in a delegate of their own.
