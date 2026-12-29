@@ -1939,15 +1939,30 @@ class GraphModuleDeserializer:
         }
         args = []
         kwargs = {}
-        for schema_arg in schema_args:
-            is_positional = (
-                not schema_arg.has_default_value() and not schema_arg.kwarg_only
-            )
-            if is_positional:
+        # Edge graphs pass optional schema arguments positionally. Backends such
+        # as XNNPACK read those values from node.args, so they must stay there
+        # after a save/load round trip.
+        positional_schema = [
+            schema_arg for schema_arg in schema_args if not schema_arg.kwarg_only
+        ]
+        last_present = -1
+        for i, schema_arg in enumerate(positional_schema):
+            if schema_arg.name in actual_args:
+                last_present = i
+        for i, schema_arg in enumerate(positional_schema):
+            if i > last_present:
+                break
+            if schema_arg.name in actual_args:
                 args.append(actual_args[schema_arg.name])
+            elif schema_arg.has_default_value():
+                args.append(schema_arg.default_value)
             else:
-                if schema_arg.name in actual_args:
-                    kwargs[schema_arg.name] = actual_args[schema_arg.name]
+                raise SerializeError(
+                    f"Missing required argument '{schema_arg.name}' for {target}"
+                )
+        for schema_arg in schema_args:
+            if schema_arg.kwarg_only and schema_arg.name in actual_args:
+                kwargs[schema_arg.name] = actual_args[schema_arg.name]
         return tuple(args), kwargs
 
     def deserialize_hoo_inputs(self, inputs: List[NamedArgument]):

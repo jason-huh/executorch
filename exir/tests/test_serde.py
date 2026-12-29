@@ -12,7 +12,7 @@ import os
 import tempfile
 import unittest
 from contextlib import contextmanager
-from typing import Dict, Iterator, Tuple
+from typing import Dict, Iterator, List, Tuple
 
 import executorch.exir as exir
 
@@ -126,6 +126,56 @@ class TestSerde(unittest.TestCase):
                 buffer.seek(0)
                 loaded_ep = exir.load(buffer)
                 self.check_ep(executorch, loaded_ep, inputs)
+
+    def _call_nodes(
+        self, graph: torch.fx.Graph, target_substr: str
+    ) -> List[torch.fx.Node]:
+        return [
+            node
+            for node in graph.nodes
+            if node.op == "call_function" and target_substr in str(node.target)
+        ]
+
+    def test_load_keeps_optional_positional_arguments(self) -> None:
+        x = torch.tensor([-3.0, 0.5, 4.0, 9.0])
+        edge = to_edge(export(torch.nn.ReLU6(), (x,)))
+        before = self._call_nodes(edge.exported_program().graph, "hardtanh")
+        self.assertEqual(len(before), 1)
+        self.assertEqual(before[0].args[1:], (0.0, 6.0))
+        self.assertEqual(dict(before[0].kwargs), {})
+
+        buffer = io.BytesIO()
+        exir.save(edge.exported_program(), buffer)
+        buffer.seek(0)
+        loaded = EdgeProgramManager(exir.load(buffer))
+        after = self._call_nodes(loaded.exported_program().graph, "hardtanh")
+        self.assertEqual(len(after), 1)
+        self.assertEqual(after[0].args[1:], (0.0, 6.0))
+        self.assertEqual(dict(after[0].kwargs), {})
+
+        slice_inputs = (torch.arange(6.0).reshape(2, 3),)
+
+        class Slice(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x[:, 1:3]
+
+        slice_edge = to_edge(export(Slice(), slice_inputs))
+        slice_buffer = io.BytesIO()
+        exir.save(slice_edge.exported_program(), slice_buffer)
+        slice_buffer.seek(0)
+        loaded_slice = EdgeProgramManager(exir.load(slice_buffer))
+        slice_nodes = self._call_nodes(loaded_slice.exported_program().graph, "slice")
+        self.assertGreaterEqual(len(slice_nodes), 1)
+        for node in slice_nodes:
+            self.assertGreaterEqual(len(node.args), 2)
+            self.assertEqual(dict(node.kwargs), {})
+
+        lowered = edge.to_backend(XnnpackFloatingPointPartitioner())
+        loaded_lowered = loaded.to_backend(XnnpackFloatingPointPartitioner())
+        expected = lowered.exported_program().module()(x)
+        actual = loaded_lowered.exported_program().module()(x)
+        self.assertTrue(torch.equal(expected, actual))
+        self.assertTrue(torch.equal(actual, torch.nn.ReLU6()(x)))
 
     def test_basic(self) -> None:
         class MyModule(torch.nn.Module):
