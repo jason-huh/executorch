@@ -1046,6 +1046,27 @@ class TestProgramManagers(unittest.TestCase):
         except SpecViolationError:
             self.fail("Should not error out on linalg_vector_norm op")
 
+    def test_to_edge_accepts_unfold(self):
+        class Unfold(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x.unfold(dimension=-1, size=3, step=2)
+
+        example = torch.randn(2, 16)
+        ep = export(Unfold(), (example,), strict=True)
+        edge = to_edge(ep)
+        targets = [
+            node.target
+            for node in edge.exported_program().graph.nodes
+            if node.op == "call_function"
+        ]
+        self.assertIn(exir_ops.edge.aten.unfold_copy.default, targets)
+        self.assertNotIn(exir_ops.edge.aten.unfold.default, targets)
+
+        eager = Unfold()(example)
+        et = edge.to_executorch()
+        actual = _load_for_executorch_from_buffer(et.buffer).forward((example,))[0]
+        torch.testing.assert_close(actual, eager)
+
     @staticmethod
     def _count_nodes(graph_module, targets):
         """Count nodes in graph_module whose target matches any in targets."""

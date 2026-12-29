@@ -158,3 +158,18 @@ class TestEdgeDialectVerifier(unittest.TestCase):
         export_model = export(model, (torch.randn(2, 2, 2, 2),), strict=True)
         with self.assertRaises(RuntimeError):
             to_edge(export_model, compile_config=config)
+
+    def test_to_edge_accepts_unfold(self) -> None:
+        class Unfold(nn.Module):
+            def forward(self, x):
+                return x.unfold(dimension=-1, size=3, step=2)
+
+        exported = export(Unfold(), (torch.randn(2, 16),), strict=True)
+        edge = to_edge(exported)
+        targets = [
+            node.target
+            for node in edge.exported_program().graph.nodes
+            if node.op == "call_function"
+        ]
+        self.assertIn(ops.edge.aten.unfold_copy.default, targets)
+        self.assertNotIn(ops.edge.aten.unfold.default, targets)
