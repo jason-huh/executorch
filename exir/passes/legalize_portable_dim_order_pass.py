@@ -74,8 +74,10 @@ def _copy_is_correct(op, destination, source, memory_format, has_dim_order) -> b
 class LegalizePortableDimOrderPass(ExportPass):
     """Insert dim-order copies before portable ops that need another layout.
 
-    Runs during ``edge -> executorch`` lowering on leftover edge ops whose
-    portable kernels require default dim order on their primary input. The
+    Runs after a partitioner has tagged nodes, before those nodes are compiled,
+    and again during ``edge -> executorch`` on leftover edge ops whose
+    portable kernels require default dim order on their primary input. Nodes
+    already tagged for a delegate are left unchanged. The
     portable ``copy`` kernels read the source in the memory order of the tensor
     they copy into, except when they broadcast: then they write that tensor as
     if it were contiguous. The in-place ``copy_`` also needs both tensors to
@@ -95,6 +97,8 @@ class LegalizePortableDimOrderPass(ExportPass):
     }
 
     def call_operator(self, op, args, kwargs, meta):
+        if meta.data.get("delegation_tag") is not None:
+            return super().call_operator(op, args, kwargs, meta)
         if op == exir_ops.edge.aten.copy.default or op in _IN_PLACE_COPY_OPS:
             return self._legalize_copy(op, args, kwargs, meta)
         if op not in self._target_ops:

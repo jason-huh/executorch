@@ -7,13 +7,15 @@
 import unittest
 
 import torch
+from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner
 from executorch.exir import to_edge_transform_and_lower
-from executorch.exir.capture._config import ExecutorchBackendConfig
+from executorch.exir.capture._config import EdgeCompileConfig, ExecutorchBackendConfig
 from executorch.exir.dialects._ops import ops as exir_ops
 from executorch.exir.passes import LegalizePortableDimOrderPass
 from executorch.extension.pybindings.portable_lib import (  # @manual
     _load_for_executorch_from_buffer,
 )
+from executorch.runtime import Runtime
 from torch.export import Dim, export
 from torch.testing import FileCheck
 
@@ -109,6 +111,26 @@ class AvgPoolCopyModule(torch.nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = torch.nn.functional.avg_pool2d(x, 2)
         return torch.empty_like(x, memory_format=torch.channels_last).copy_(x)
+
+
+class AvgPoolThenConvModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.pool = torch.nn.AvgPool2d(3, stride=1, padding=1)
+        self.conv = torch.nn.Conv2d(8, 8, 3, padding=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(self.pool(x))
+
+
+class AvgPoolReluSoftmaxModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.pool = torch.nn.AvgPool2d(3, stride=1, padding=1)
+        self.relu = torch.nn.ReLU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.softmax(self.relu(self.pool(x)), dim=1)
 
 
 class TestLegalizePortableDimOrderPass(unittest.TestCase):
@@ -534,3 +556,62 @@ class TestLegalizePortableDimOrderPass(unittest.TestCase):
                     executorch_module.run_method("forward", sample_input)[0],
                     module(*sample_input),
                 )
+
+    def _run_xnnpack(self, module: torch.nn.Module, sample_input, compile_config=None):
+        edge = to_edge_transform_and_lower(
+            export(module, sample_input, strict=True),
+            partitioner=[XnnpackPartitioner()],
+            compile_config=compile_config,
+        )
+        program = Runtime.get().load_program(edge.to_executorch().buffer)
+        return edge, program.load_method("forward").execute(list(sample_input))[0]
+
+    def test_issue_27235_delegate_reads_portable_avg_pool(self) -> None:
+        torch.manual_seed(0)
+        module = AvgPoolThenConvModule().eval()
+        for shape in ((1, 8, 8, 8), (1, 8, 16, 16)):
+            with self.subTest(shape=shape):
+                sample_input = (
+                    torch.randn(*shape).to(memory_format=torch.channels_last),
+                )
+                edge, runtime_output = self._run_xnnpack(module, sample_input)
+                torch.testing.assert_close(runtime_output, module(*sample_input))
+
+                graph_module = edge.to_executorch().exported_program().graph_module
+                pool_nodes = self._find_call_function_nodes(
+                    graph_module, "aten.avg_pool2d"
+                )
+                self.assertEqual(len(pool_nodes), 1)
+                delegate_nodes = self._find_call_function_nodes(
+                    graph_module, "executorch_call_delegate"
+                )
+                consumers = [
+                    node for node in delegate_nodes if pool_nodes[0] in node.args
+                ]
+                self.assertEqual(len(consumers), 1)
+                pool_dim_order = tuple(
+                    int(d) for d in pool_nodes[0].meta["val"].dim_order()
+                )
+                delegate_input_dim_order = tuple(
+                    int(d) for d in consumers[0].args[-1].meta["val"].dim_order()
+                )
+                self.assertEqual(pool_dim_order, delegate_input_dim_order)
+
+    def test_issue_27235_softmax_after_delegated_relu(self) -> None:
+        torch.manual_seed(0)
+        module = AvgPoolReluSoftmaxModule().eval()
+        sample_input = (torch.randn(1, 8, 8, 8).to(memory_format=torch.channels_last),)
+        _, runtime_output = self._run_xnnpack(module, sample_input)
+        torch.testing.assert_close(runtime_output, module(*sample_input))
+
+    def test_skip_dim_order_does_not_legalize_in_to_backend(self) -> None:
+        module = AvgPoolThenConvModule().eval()
+        sample_input = (torch.randn(1, 8, 8, 8).to(memory_format=torch.channels_last),)
+        edge = to_edge_transform_and_lower(
+            export(module, sample_input, strict=True),
+            partitioner=[XnnpackPartitioner()],
+            compile_config=EdgeCompileConfig(_skip_dim_order=True),
+        )
+        FileCheck().check_not("_to_dim_order_copy").run(
+            edge.exported_program().graph_module.code
+        )

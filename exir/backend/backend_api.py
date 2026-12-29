@@ -42,6 +42,56 @@ from torch.export.exported_program import ExportedProgram, InputSpec, OutputSpec
 logger = logging.getLogger(__name__)
 
 
+def _needs_portable_dim_order_legalization(edge_program: ExportedProgram) -> bool:
+    from executorch.exir.dialects._ops import ops as exir_ops
+    from executorch.exir.passes.legalize_portable_dim_order_pass import (
+        _IN_PLACE_COPY_OPS,
+        LegalizePortableDimOrderPass,
+    )
+
+    copy_ops = {exir_ops.edge.aten.copy.default, *_IN_PLACE_COPY_OPS}
+    legalize_ops = LegalizePortableDimOrderPass._target_ops | copy_ops
+    for module in edge_program.graph_module.modules():
+        if not isinstance(module, torch.fx.GraphModule):
+            continue
+        for node in module.graph.nodes:
+            if (
+                node.op != "call_function"
+                or node.meta.get("delegation_tag") is not None
+                or node.target not in legalize_ops
+            ):
+                continue
+            for arg in node.args:
+                val = arg.meta.get("val") if isinstance(arg, torch.fx.Node) else None
+                if isinstance(val, torch.Tensor) and tuple(
+                    int(d) for d in val.dim_order()
+                ) != tuple(range(val.dim())):
+                    return True
+    return False
+
+
+def _legalize_portable_dim_order(edge_program: ExportedProgram) -> ExportedProgram:
+    # Portable kernels such as avg_pool2d need contiguous inputs. Legalize those
+    # layouts after the partitioner has chosen operators and before backends
+    # compile against tensor dim orders. Tagged nodes stay in the delegate.
+    verifier = getattr(edge_program, "verifier", None)
+    if isinstance(verifier, type):
+        verifier = verifier()
+    if getattr(verifier, "use_dim_order", True) is False:
+        return edge_program
+    if not _needs_portable_dim_order_legalization(edge_program):
+        return edge_program
+
+    from executorch.exir.pass_manager import ExportedProgramPassManager
+    from executorch.exir.passes.legalize_portable_dim_order_pass import (
+        LegalizePortableDimOrderPass,
+    )
+
+    return ExportedProgramPassManager([LegalizePortableDimOrderPass()])(
+        edge_program
+    ).exported_program
+
+
 @singledispatch
 def to_backend(args):
     """
@@ -429,6 +479,8 @@ def _(
         tagged_exported_program, partitioner_result.partition_tags.keys()
     )
 
+    tagged_exported_program = _legalize_portable_dim_order(tagged_exported_program)
+
     tagged_graph_module = _partition_and_lower(
         tagged_exported_program.graph_module,
         partitioner_result,
@@ -756,6 +808,9 @@ def _(
         _maybe_duplicate_constant_nodes(
             tagged_exported_program, partitioner_result.partition_tags.keys()
         )
+
+        tagged_exported_program = _legalize_portable_dim_order(tagged_exported_program)
+        method_to_tagged_exported_program[method_name] = tagged_exported_program
 
         backend_id_to_call_submodule_nodes = _create_partitions(
             tagged_exported_program.graph_module,
