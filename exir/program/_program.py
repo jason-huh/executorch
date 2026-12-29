@@ -53,6 +53,9 @@ from executorch.exir.passes import (
     ReplaceEmptyLikePass,
 )
 from executorch.exir.passes.constant_prop_pass import fold_constant_transposes
+from executorch.exir.passes.copy_written_constants_pass import (
+    copy_written_constants_pass,
+)
 from executorch.exir.passes.delegate_scratch_pass import DelegateScratchSpecPass
 from executorch.exir.passes.external_constants_pass import (
     external_constants_pass,
@@ -1878,6 +1881,7 @@ class EdgeProgramManager:
                     ops_to_inplace=DEFAULT_INPLACEABLE_OPS | extra,
                 )
             program = weights_to_outputs_pass(program)
+            program = copy_written_constants_pass(program)
             program = unsafe_remove_auto_functionalized_pass(program)
             gm, new_signature = insert_write_back_for_buffers_pass(program)
             new_gm = program.graph_module
