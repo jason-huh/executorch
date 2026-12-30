@@ -3613,6 +3613,52 @@ class TestEmit(unittest.TestCase):
         loaded = _load_for_executorch_from_buffer(program.buffer)
         torch.testing.assert_close(loaded.forward(inputs)[0], model(*inputs))
 
+    def test_view_of_captured_tensor_in_scan_body(self) -> None:
+        from torch._higher_order_ops.scan import scan
+
+        class ScanCapturedView(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("table", torch.arange(6.0))
+
+            def forward(self, x):
+                table = self.table
+
+                def combine(carry, row):
+                    out = row + table.view(2, 3)[1]
+                    return carry + out, out
+
+                return scan(combine, torch.zeros(3), x)
+
+        model = ScanCapturedView()
+        x = torch.tensor([[1.0, 2.0, 3.0], [40.0, 50.0, 60.0]])
+        program = to_edge(export(model, (x,), strict=True)).to_executorch()
+        loaded = _load_for_executorch_from_buffer(program.buffer)
+        eager = model(x)
+        actual = loaded.forward((x,))
+        torch.testing.assert_close(actual[0], eager[0])
+        torch.testing.assert_close(actual[1], eager[1])
+
+    def test_view_inside_scan_body(self) -> None:
+        from torch._higher_order_ops.scan import scan
+
+        class ScanBodyView(torch.nn.Module):
+            def forward(self, x):
+                def combine(carry, row):
+                    out = row.view(3) + 1
+                    return carry + out, out
+
+                return scan(combine, torch.zeros(3), x)
+
+        model = ScanBodyView()
+        x = torch.tensor([[1.0, 2.0, 3.0], [40.0, 50.0, 60.0]])
+        program = to_edge(export(model, (x,), strict=True)).to_executorch()
+        loaded = _load_for_executorch_from_buffer(program.buffer)
+        eager = model(x)
+        actual = loaded.forward((x,))
+        torch.testing.assert_close(actual[0], eager[0])
+        torch.testing.assert_close(actual[1], eager[1])
+
     def test_view_of_external_constant(self) -> None:
         class ExternalWeight(torch.nn.Module):
             def __init__(self):

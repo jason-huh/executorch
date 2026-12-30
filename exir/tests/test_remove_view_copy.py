@@ -491,6 +491,25 @@ class TestRemoveViewCopy(unittest.TestCase):
             inputs = (x, torch.tensor([i]))
             torch.testing.assert_close(loaded.forward(inputs)[0], model(*inputs))
 
+    def test_write_into_int_buffer_view_does_not_mutate_buffer(self) -> None:
+        class TestModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("table", torch.arange(6, dtype=torch.int32))
+
+            def forward(self, x, i):
+                return self.table.view(2, 3).index_put((i,), x[0])
+
+        model = TestModel()
+        x = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32)
+        program = to_edge(
+            torch.export.export(model, (x, torch.tensor([0])), strict=True)
+        ).to_executorch(ExecutorchBackendConfig(run_reinplace_pass=True))
+        loaded = _load_for_executorch_from_buffer(program.buffer)
+        for i in (0, 1):
+            inputs = (x, torch.tensor([i]))
+            torch.testing.assert_close(loaded.forward(inputs)[0], model(*inputs))
+
     def test_later_view_keeps_copy_across_base_write(self) -> None:
         class TestModel(nn.Module):
             def forward(self, x, i):
