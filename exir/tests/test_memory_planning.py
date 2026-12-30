@@ -1482,6 +1482,130 @@ class TestMap(unittest.TestCase):
             self.assertEqual(v_cache[0].val.allocation_info.memory_offset_high, 0)
 
 
+class _SharedStateModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("state", torch.zeros(1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.state.add_(x)
+        return self.state + 0
+
+
+class _SharedStateRead(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("state", torch.zeros(1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.state * 2
+
+
+def _run_shared_methods(
+    program_buffer: bytes, x: torch.Tensor, *names: str
+) -> List[float]:
+    from executorch.runtime import Runtime
+
+    program = Runtime.get().load_program(program_buffer)
+    return [program.load_method(name).execute((x,))[0].item() for name in names]
+
+
+class TestSharedMutableBuffers(unittest.TestCase):
+    def test_renamed_buffer_shares_storage(self) -> None:
+        model = _SharedStateModel().eval()
+        x = torch.ones(1)
+        methods = {
+            "forward": export(model, (x,)),
+            "wrapped": export(torch.nn.Sequential(model), (x,)),
+        }
+        program = to_edge(methods).to_executorch(
+            ExecutorchBackendConfig(
+                memory_planning_pass=MemoryPlanningPass(share_mutable_buffers=True)
+            )
+        )
+        self.assertEqual(
+            _run_shared_methods(program.buffer, x, "forward", "wrapped"),
+            [1.0, 2.0],
+        )
+
+    def test_const_prop_keeps_buffer_mutated_by_another_method(self) -> None:
+        model = _SharedStateModel().eval()
+        reader = _SharedStateRead().eval()
+        reader.state = model.state
+        x = torch.ones(1)
+        methods = {"forward": export(model, (x,)), "read": export(reader, (x,))}
+        program = to_edge(methods).to_executorch(
+            ExecutorchBackendConfig(
+                memory_planning_pass=MemoryPlanningPass(share_mutable_buffers=True),
+                do_quant_fusion_and_const_prop=True,
+            )
+        )
+        self.assertEqual(
+            _run_shared_methods(program.buffer, x, "forward", "read"),
+            [1.0, 3.0],
+        )
+
+    def test_separate_sharing_passes_are_rejected(self) -> None:
+        model = _SharedStateModel().eval()
+        x = torch.ones(1)
+        methods = {
+            "forward": export(model, (x,)),
+            "other": export(torch.nn.Sequential(_SharedStateModel().eval()), (x,)),
+        }
+        with self.assertRaisesRegex(ValueError, "one MemoryPlanningPass"):
+            to_edge(methods).to_executorch(
+                ExecutorchBackendConfig(
+                    memory_planning_pass={
+                        name: MemoryPlanningPass(share_mutable_buffers=True)
+                        for name in methods
+                    }
+                )
+            )
+
+    def test_sharing_pass_can_be_reused(self) -> None:
+        model = _SharedStateModel().eval()
+        x = torch.ones(1)
+        planning = MemoryPlanningPass(share_mutable_buffers=True)
+        for _ in range(2):
+            program = to_edge({"forward": export(model, (x,))}).to_executorch(
+                ExecutorchBackendConfig(memory_planning_pass=planning)
+            )
+            self.assertEqual(_run_shared_methods(program.buffer, x, "forward"), [1.0])
+
+    def test_one_sharing_pass_can_plan_two_methods_from_a_dict(self) -> None:
+        model = _SharedStateModel().eval()
+        x = torch.ones(1)
+        planning = MemoryPlanningPass(share_mutable_buffers=True)
+        methods = {"forward": export(model, (x,)), "again": export(model, (x,))}
+        program = to_edge(methods).to_executorch(
+            ExecutorchBackendConfig(
+                memory_planning_pass={name: planning for name in methods}
+            )
+        )
+        self.assertEqual(
+            _run_shared_methods(program.buffer, x, "forward", "again"),
+            [1.0, 2.0],
+        )
+
+    def test_distinct_buffers_do_not_share_when_names_differ(self) -> None:
+        first = _SharedStateModel().eval()
+        second = _SharedStateModel().eval()
+        x = torch.ones(1)
+        methods = {
+            "forward": export(first, (x,)),
+            "other": export(torch.nn.Sequential(second), (x,)),
+        }
+        program = to_edge(methods).to_executorch(
+            ExecutorchBackendConfig(
+                memory_planning_pass=MemoryPlanningPass(share_mutable_buffers=True)
+            )
+        )
+        self.assertEqual(
+            _run_shared_methods(program.buffer, x, "forward", "other", "forward"),
+            [1.0, 1.0, 2.0],
+        )
+
+
 class TestDeviceAwareMemoryPlanning(unittest.TestCase):
     """Tests for per-device memory planning (separate buffers per device type)."""
 

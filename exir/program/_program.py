@@ -62,6 +62,11 @@ from executorch.exir.passes.external_constants_pass import (
 from executorch.exir.passes.insert_write_back_for_buffers_pass import (
     insert_write_back_for_buffers_pass,
 )
+from executorch.exir.passes.memory_planning_pass import (
+    fqns_mutated_across_methods,
+    MemoryPlanningPass,
+    shared_buffer_aliases,
+)
 from executorch.exir.passes.normalize_view_copy_base_pass import (
     NormalizeViewCopyBasePass,
 )
@@ -1862,6 +1867,55 @@ class EdgeProgramManager:
         epm._etrecord = self._etrecord
         return epm
 
+    def _prepare_shared_mutable_buffer_planning(
+        self,
+        config: ExecutorchBackendConfig,
+        programs: Dict[str, ExportedProgram],
+    ) -> None:
+        planning = config.memory_planning_pass
+        method_passes = (
+            {
+                name: planning.get(name, ExecutorchBackendConfig().memory_planning_pass)
+                for name in programs
+            }
+            if isinstance(planning, dict)
+            else {name: planning for name in programs}
+        )
+        sharing_passes = [
+            memory_pass
+            for memory_pass in method_passes.values()
+            if isinstance(memory_pass, MemoryPlanningPass)
+            and memory_pass.share_mutable_buffers
+        ]
+        unique_sharing = {
+            id(memory_pass): memory_pass for memory_pass in sharing_passes
+        }
+        if len(unique_sharing) > 1:
+            raise ValueError(
+                "share_mutable_buffers needs one MemoryPlanningPass for every method. "
+                "A separate pass for each method can place different buffers at the same address."
+            )
+        if unique_sharing and any(
+            memory_pass is not next(iter(unique_sharing.values()))
+            for memory_pass in method_passes.values()
+        ):
+            raise ValueError(
+                "share_mutable_buffers needs one MemoryPlanningPass for every method."
+            )
+
+        aliases = shared_buffer_aliases(programs) if unique_sharing else {}
+        seen: Set[int] = set()
+        for memory_pass in method_passes.values():
+            if not isinstance(memory_pass, MemoryPlanningPass):
+                continue
+            pass_id = id(memory_pass)
+            if pass_id in seen:
+                continue
+            seen.add(pass_id)
+            memory_pass.reset_shared_state()
+            if memory_pass.share_mutable_buffers:
+                memory_pass.shared_buffer_aliases = aliases
+
     @et_logger("to_executorch")
     def to_executorch(  # noqa (FLAKE8) C901
         self,
@@ -1908,6 +1962,12 @@ class EdgeProgramManager:
             if program is not self._edge_programs[name]
         }
         execution_programs: Dict[str, ExportedProgram] = {}
+        keep_mutable_fqns = (
+            fqns_mutated_across_methods(programs)
+            if config.do_quant_fusion_and_const_prop
+            else None
+        )
+        self._prepare_shared_mutable_buffer_planning(config, programs)
         for name, program in programs.items():
             if config.do_quant_fusion_and_const_prop:
                 if program.graph_signature.backward_signature is not None:
@@ -1915,7 +1975,9 @@ class EdgeProgramManager:
                         "Cannot run do_quant_fusion_and_const_prop on a graph with a backward signature intended for on-device training."
                         " Please set do_quant_fusion_and_const_prop to False in the ExecutorchBackendConfig."
                     )
-                program = quant_fusion_and_const_prop_pass(program)
+                program = quant_fusion_and_const_prop_pass(
+                    program, keep_mutable_fqns=keep_mutable_fqns
+                )
             if config.run_reinplace_pass or config.reinplace_extra_ops:
                 extra = config.reinplace_extra_ops or frozenset()
                 program = reinplace_pass(
@@ -1991,12 +2053,17 @@ class EdgeProgramManager:
         self._folded_methods.update(folded)
         self._edge_programs.update(execution_programs)
         # After running memory planning on all entry points we can run the cross entry point memory planning
-        if isinstance(config.memory_planning_pass, dict):
-            for memory_planning_pass in config.memory_planning_pass.values():
-                if hasattr(memory_planning_pass, "run_multimethod"):
-                    memory_planning_pass.run_multimethod()
-        else:
-            memory_planning_pass = config.memory_planning_pass
+        seen_planning_passes: Set[int] = set()
+        planning_passes = (
+            config.memory_planning_pass.values()
+            if isinstance(config.memory_planning_pass, dict)
+            else (config.memory_planning_pass,)
+        )
+        for memory_planning_pass in planning_passes:
+            pass_id = id(memory_planning_pass)
+            if pass_id in seen_planning_passes:
+                continue
+            seen_planning_passes.add(pass_id)
             if hasattr(memory_planning_pass, "run_multimethod"):
                 memory_planning_pass.run_multimethod()
 

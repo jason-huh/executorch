@@ -10,7 +10,7 @@ import logging
 import warnings
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 import torch
 from executorch.exir._warnings import deprecated
@@ -30,6 +30,7 @@ from executorch.exir.operator.convert import get_out_args_from_opoverload
 from executorch.exir.pass_base import PassBase, PassResult
 from executorch.exir.tensor import ALIGNMENT, TensorSpec
 from torch import fx
+from torch.export import ExportedProgram
 from torch.export.exported_program import ExportGraphSignature
 from torch.fx import Node
 
@@ -82,13 +83,87 @@ def _get_spec_from_node(node: fx.Node) -> TensorSpec:
     return specs[0]
 
 
+def _buffer_storage_ptr(program: ExportedProgram, fqn: str) -> Optional[int]:
+    tensor = program.state_dict.get(fqn)
+    if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu":
+        return None
+    if tensor.numel() == 0:
+        return None
+    ptr = int(tensor.data_ptr())
+    return ptr or None
+
+
+def shared_buffer_aliases(
+    programs: Mapping[str, ExportedProgram],
+) -> Dict[str, str]:
+    """Map each buffer name to one canonical name.
+
+    Methods match when they use the same fully qualified name, or when their
+    exported buffers still share storage. A wrapper such as Sequential can
+    rename `state` to `0.state` without making a second buffer.
+    """
+    parent: Dict[str, str] = {}
+
+    def find(name: str) -> str:
+        parent.setdefault(name, name)
+        while parent[name] != name:
+            parent[name] = parent[parent[name]]
+            name = parent[name]
+        return name
+
+    def union(left: str, right: str) -> None:
+        root_left, root_right = find(left), find(right)
+        if root_left == root_right:
+            return
+        if root_right < root_left:
+            root_left, root_right = root_right, root_left
+        parent[root_right] = root_left
+
+    ptr_to_fqn: Dict[int, str] = {}
+    for program in programs.values():
+        for fqn in program.graph_signature.inputs_to_buffers.values():
+            find(fqn)
+            ptr = _buffer_storage_ptr(program, fqn)
+            if ptr is None:
+                continue
+            previous = ptr_to_fqn.get(ptr)
+            if previous is None:
+                ptr_to_fqn[ptr] = fqn
+            else:
+                union(fqn, previous)
+    return {fqn: find(fqn) for fqn in parent}
+
+
+def fqns_mutated_across_methods(
+    programs: Mapping[str, ExportedProgram],
+) -> Set[str]:
+    """Return buffer names that any method writes, including renamed aliases."""
+    aliases = shared_buffer_aliases(programs)
+    mutated_keys = {
+        aliases.get(fqn, fqn)
+        for program in programs.values()
+        for fqn in program.graph_signature.buffers_to_mutate.values()
+    }
+    live: Set[str] = set()
+    for program in programs.values():
+        for fqn in program.graph_signature.inputs_to_buffers.values():
+            if aliases.get(fqn, fqn) in mutated_keys:
+                live.add(fqn)
+    return live
+
+
 def _insert_mutable_buffer_specs(
-    state: "_MemoryPlanningState", gm: torch.fx.GraphModule, gs: ExportGraphSignature
+    state: "_MemoryPlanningState",
+    gm: torch.fx.GraphModule,
+    gs: ExportGraphSignature,
+    aliases: Optional[Mapping[str, str]] = None,
 ):
     for node in gm.graph.nodes:
         is_mutable, fqn = _is_mutable_buffer(node, gs)
         if is_mutable:
             assert fqn
+            if aliases is not None:
+                fqn = aliases.get(fqn, fqn)
             spec = _get_spec_from_node(node)
             if (
                 getattr(spec, "mem_id", None) is not None
@@ -106,6 +181,8 @@ def _insert_mutable_buffer_specs(
         # So cache it and later double check that this buffer never appears mutable
         if is_buffer:
             assert fqn
+            if aliases is not None:
+                fqn = aliases.get(fqn, fqn)
             spec = _get_spec_from_node(node)
             if (
                 getattr(spec, "mem_id", None) is not None
@@ -221,10 +298,17 @@ class MemoryPlanningPass(PassBase):
         self.share_mutable_buffers = share_mutable_buffers
         self.alignment = alignment
         self.state = _MemoryPlanningState()
+        self.shared_buffer_aliases: Dict[str, str] = {}
+        self._shared_plan_done = False
         # Set by EdgeProgramManager.to_executorch() from the top-level
         # ExecutorchBackendConfig. When True, apply_algo partitions specs by
         # device so non-CPU buffers get their own memory arenas.
         self.enable_non_cpu_memory_planning: bool = False
+
+    def reset_shared_state(self) -> None:
+        self.state = _MemoryPlanningState()
+        self.shared_buffer_aliases = {}
+        self._shared_plan_done = False
 
     def _set_alloc_node_spec(self, graph_module: torch.fx.GraphModule) -> None:
         """
@@ -310,7 +394,12 @@ class MemoryPlanningPass(PassBase):
         if self.share_mutable_buffers and graph_signature is not None:
             self.state.graph_modules.append(graph_module)
             _check_default_mem_ids(graph_module)
-            _insert_mutable_buffer_specs(self.state, graph_module, graph_signature)
+            _insert_mutable_buffer_specs(
+                self.state,
+                graph_module,
+                graph_signature,
+                self.shared_buffer_aliases,
+            )
 
         # TODO: make the verifier do the work recursively to handle
         # control flow
@@ -346,10 +435,12 @@ class MemoryPlanningPass(PassBase):
     def run_multimethod(self):
         """Resolve any memory planning done across entry points, called after run is called on all entry points."""
         if self.share_mutable_buffers:
+            if self._shared_plan_done:
+                return
             arena: int = 0
 
-            # Every spec that shares an fqn is the same tensor! So we give it the same id and offset
-            # anywhere it appears.
+            # Specs that share a canonical name are the same tensor, even when
+            # one method sees that tensor under another fully qualified name.
             for fqn, specs_set in self.state.mutable_buffers.items():
                 specs = list(specs_set)
                 # If the same buffer appears in mutable and maybe mutable then we know it is in fact mutable.
@@ -370,3 +461,4 @@ class MemoryPlanningPass(PassBase):
                         "Cannot share mutable state if not using default memory ids"
                     )
                 graph_module.meta["non_const_buffer_sizes"].append(arena)
+            self._shared_plan_done = True

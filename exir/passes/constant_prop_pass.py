@@ -9,7 +9,7 @@ import hashlib
 import logging
 import operator
 from collections import Counter, OrderedDict
-from typing import Any, cast, Mapping, Optional
+from typing import AbstractSet, Any, cast, Mapping, Optional
 
 import torch
 from executorch.exir import memory
@@ -122,6 +122,7 @@ def _get_buffer(
 
 def get_constant_placeholder_dict(
     exported_program: ExportedProgram,
+    keep_mutable_fqns: Optional[AbstractSet[str]] = None,
 ) -> OrderedDict[torch.fx.Node, torch.Tensor]:
     """
     Returns a dictionary of placeholder node -> constant tensor.
@@ -139,6 +140,9 @@ def get_constant_placeholder_dict(
                 inputs.parameters[node.name]
             ]
         elif inputs.is_constant_buffer(node):
+            fqn = inputs.buffers.get(node.name)
+            if keep_mutable_fqns is not None and fqn in keep_mutable_fqns:
+                continue
             const_node_to_tensor[node] = cast(
                 torch.Tensor, _get_buffer(exported_program, inputs, node)
             )
@@ -253,12 +257,15 @@ def _nodes_written_in_place(
 def get_propagated_const_tensor_dict(
     exported_program: ExportedProgram,
     custom_skip_targets: Optional[set[EdgeOpOverload]],
+    keep_mutable_fqns: Optional[AbstractSet[str]] = None,
 ) -> OrderedDict[torch.fx.Node, torch.Tensor]:
     """
     Propagates constants and returns a dictionary of node->constant tensors.
     """
     # Initialize dict with all constant placeholders.
-    const_node_to_tensor = get_constant_placeholder_dict(exported_program)
+    const_node_to_tensor = get_constant_placeholder_dict(
+        exported_program, keep_mutable_fqns
+    )
 
     if custom_skip_targets is not None:
         all_skip_targets = custom_skip_targets
@@ -509,6 +516,7 @@ def constant_prop_pass(
     exported_program: ExportedProgram,
     custom_skip_targets: Optional[set[EdgeOpOverload]] = None,
     _skip_dim_order: bool = True,
+    keep_mutable_fqns: Optional[AbstractSet[str]] = None,
 ) -> ExportedProgram:
     """
     This pass is for constant propagation for Exported Program with lifted parameters,
@@ -540,7 +548,7 @@ def constant_prop_pass(
         )
 
     const_node_to_tensor = get_propagated_const_tensor_dict(
-        exported_program, custom_skip_targets
+        exported_program, custom_skip_targets, keep_mutable_fqns
     )
 
     # Get old input specs.
